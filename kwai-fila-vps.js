@@ -55,15 +55,19 @@ async function processar(f){
   try{
     const {data:p,error:pe}=await supabase.from('agencia_solicitacoes_ingresso').select('*').eq('id',f.solicitacao_id).single();
     if(pe)throw pe;if(!valid(p,f))return await finish('bloqueado','Solicitação mudou ou não permite envio');
-    const {data:u,error:ue}=await supabase.from('agencia_usuarios').select('nome_agente,ativo').eq('user_id',p.solicitante_id).single();
+    const {data:u,error:ue}=await supabase.from('agencia_usuarios').select('nome_agente,ativo,email,perfil').eq('user_id',p.solicitante_id).single();
     if(ue)throw ue;
-    const name=String(u?.nome_agente||'').trim();
-    if(!u?.ativo||!name)return await finish('bloqueado','Recrutador inativo ou sem nome cadastrado');
+    const {data:actor,error:ae}=await supabase.from('agencia_usuarios').select('ativo,perfil').eq('user_id',f.solicitado_por).single();
+    if(ae)throw ae;
+    if(!actor?.ativo||(actor.perfil!=='administrador'&&f.solicitado_por!==p.solicitante_id))return await finish('bloqueado','Agência: solicitante sem autorização ativa');
+    if(!u?.ativo&&!(f.operacao==='reenviar'&&actor.perfil==='administrador'))return await finish('bloqueado','Agência: conta original inativa; administrador deve conferir');
+    // Mesmo vínculo de administrador já utilizado pela central administrativa.
+    let name=String(u?.nome_agente||'').trim()||(u?.perfil==='administrador'&&String(u.email||'').trim().toLowerCase()==='adrianotni2017@gmail.com'?'Adm Adriano':'');
     const q=await bridge('MARAVILHA_VOYAGER_CHECK','MARAVILHA_VOYAGER_RESULT',{kwaiId:p.kwai_id},30000);
     const c=q.result;
     if(c?.status!=='consultado'||typeof c.eligible!=='boolean')throw Error(c?.error||'Consulta de identidade não confirmada');
     if(!c.eligible)return await finish('bloqueado',c.message||'Kwai não liberou o ingresso');
-    const uid=String(c.uid??c.memberId??c.member_id??c.userId??'');
+    const uid=String(c.uid??c.memberId??c.member_id??c.userId??c.data?.memberId??c.data?.uid??'');
     if(!/^\d{6,20}$/.test(uid)||!Number.isSafeInteger(Number(uid))||!String(c.name||'').trim())throw Error('UID ou nome não confirmado');
     const lists=await consultarListas();
     const match=x=>String(x.memberId??'')===uid||normalizarKwai(x.kwaiId)===normalizarKwai(p.kwai_id);
@@ -72,6 +76,12 @@ async function processar(f){
     if(history.some(x=>ativos.has(Number(x.inviteProcess))||!estadosConvite[Number(x.inviteProcess)]))return await finish('bloqueado','Convite ativo ou situação não reconhecida no Kwai');
     if(f.operacao==='reenviar'&&estadoHistorico(history)!==5)return await finish('bloqueado','Expiração do último convite não confirmada');
     if(f.operacao==='enviar'&&history.length)return await finish('bloqueado','Histórico de convite existente; confira o pedido original');
+    // Para reenvio, recuperar o agente do convite anterior se o cadastro legado não possui nome.
+    if(f.operacao==='reenviar'&&!name){
+      const previous=[...new Set(history.filter(x=>Number(x.inviteProcess)===5).map(x=>String(x.brokerName??'').trim()).filter(Boolean))];
+      if(previous.length===1)name=previous[0];
+    }
+    if(!name)return await finish('bloqueado','Agência: não foi possível identificar com segurança o recrutador original');
     const {data:latest,error:le}=await supabase.from('agencia_solicitacoes_ingresso').select('status,retorno_verificacao,kwai_id,solicitante_id').eq('id',p.id).single();
     if(le)throw le;if(!valid(latest,f))return await finish('bloqueado','Solicitação mudou durante a conferência');
     const {data:job,error:je}=await supabase.from('agencia_fila_convites_kwai').select('status').eq('id',f.id).single();
